@@ -51,7 +51,8 @@ def detect_paper_edge_x_px(img: np.ndarray, side: str, search_ratio: float = 0.2
     profile = cv2.GaussianBlur(raw_profile.reshape(1, -1), (1, 15), 0).ravel()
 
     # 纸内参考亮度：中央区域中位数
-    paper_ref = float(np.median(band[:, w // 3 : 2 * w // 3]))
+    center = np.asarray(band[:, w // 3 : 2 * w // 3], dtype=np.float32)
+    paper_ref = float(np.median(center))
     thr = paper_ref * 0.80
 
     limit = int(w * (1 - search_ratio))
@@ -300,14 +301,16 @@ def assemble_preview(
         sl = p.slice_rgba
         dy_px = round(mm_to_px(p.y_offset_mm, ref_dpi))
         region = canvas[base_y + dy_px : base_y + dy_px + sl.shape[0], x : x + sl.shape[1]]
-        if region.shape[:2] != sl.shape[:2]:
-            continue
-        alpha = sl[:, :, 3:4].astype(np.float32) / 255.0
-        ink = sl[:, :, :3].astype(np.float32)
-        base = region.astype(np.float32)
-        region[:] = np.clip(
-            base * (1 - alpha) + (base * ink / 255.0) * alpha, 0, 255
-        ).astype(np.uint8)
+        # 画布尺寸已按 max_h + 抖动上限算足，正常进不到这里；真进来了也必须推进 x——
+        # 少画一条切片只是缺一块，不推进 x 会让后面所有切片左移，整张预览错位，
+        # 而用户正是拿这张图确认"拼得回去"。防御分支自己错位比不防御更糟。
+        if region.shape[:2] == sl.shape[:2]:
+            alpha = sl[:, :, 3:4].astype(np.float32) / 255.0
+            ink = sl[:, :, :3].astype(np.float32)
+            base = region.astype(np.float32)
+            region[:] = np.clip(
+                base * (1 - alpha) + (base * ink / 255.0) * alpha, 0, 255
+            ).astype(np.uint8)
         x += sl.shape[1]
     return canvas
 

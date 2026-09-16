@@ -401,7 +401,14 @@ class BatchJob:
     perforation_seal: Seal | None = None   # 同时加盖骑缝章（全部页）
     random_spec: RandomSpec = field(default_factory=RandomSpec)
     export_options: ExportOptions = field(default_factory=ExportOptions)
-    seed: int | None = None                # 指定则可复现；None 每份文件独立随机
+    # 批次基准种子。指定则整批可复现，但每份文件用 seed + 序号派生（见 seed_for）——
+    # 直接把同一个种子发给每份文件，30 份合同会盖出 30 枚像素级相同的章，
+    # "每次的章迹都是绝版"当场失效。None = 每份文件各自随机。
+    seed: int | None = None
+
+    def seed_for(self, index: int) -> int | None:
+        """第 index 份文件的种子。None 透传（各自随机）；否则按序号派生。"""
+        return None if self.seed is None else self.seed + index
 
 
 def batch_stamp(
@@ -420,14 +427,14 @@ def batch_stamp(
             break
         if progress is not None:
             progress(i, total, Path(path).name)
-        results.append(_stamp_one(path, job))
+        results.append(_stamp_one(path, job, i))
     if progress is not None:
         progress(len(results), total, "完成")
     return results
 
 
-def _stamp_one(path: str, job: BatchJob) -> BatchResult:
-    seed = job.seed
+def _stamp_one(path: str, job: BatchJob, index: int = 0) -> BatchResult:
+    seed = job.seed_for(index)
     try:
         session = Session(build_document([path]), seed)
     except Exception as e:

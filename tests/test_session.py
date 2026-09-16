@@ -164,6 +164,39 @@ def test_batch_stamp_last_page_with_perforation(tmp_path, library, seal):
     assert kinds == {"seal", "perforation_slice"}
 
 
+def test_batch_seed_differs_per_file_but_batch_reproduces(tmp_path, library):
+    """指定种子：整批可复现，但同一批里每份文件的章迹必须各不相同。
+
+    曾经把同一个 seed 原样发给每份文件，30 份合同盖出 30 枚像素级相同的章——
+    "每次的章迹都是绝版"当场失效。指定种子的人恰恰最不会回头检查这一点。
+    """
+    seals = load_library(library)
+    tpl = [{"seal_name": "公章", "kind": "seal", "rel_x": 0.6, "rel_y": 0.8, "size_mm": 40.0}]
+    spec = RandomSpec(angle_deg=3.0, tone=0.1, dust=0.2)
+
+    def run(out_dir: Path) -> list[dict]:
+        job = BatchJob(
+            paths=[str(FIX / "1.jpg"), str(FIX / "2.jpg")],
+            template_entries=tpl,
+            seals_by_name=seals,
+            out_dir=out_dir,
+            random_spec=spec,
+            seed=5,
+        )
+        results = batch_stamp(job)
+        assert all(r.ok for r in results)
+        return [
+            json.loads(r.output.with_suffix(".sealog").read_text(encoding="utf-8"))["stamps"][0][
+                "random"
+            ]
+            for r in results
+        ]
+
+    first = run(tmp_path / "a")
+    assert first[0] is not None and first[0] != first[1]  # 同一批内逐份不同
+    assert run(tmp_path / "b") == first                   # 同 seed 重跑逐份一致
+
+
 def test_batch_cancel_stops_early(tmp_path, library):
     seals = load_library(library)
     tpl = [{"seal_name": "公章", "kind": "seal", "rel_x": 0.5, "rel_y": 0.5, "size_mm": 40.0}]

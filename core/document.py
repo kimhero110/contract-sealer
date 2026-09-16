@@ -322,7 +322,10 @@ class Document:
         assert self._pdf is not None, "PDF 句柄已关闭"
         pdf_page = self._pdf[index]
         pix = pdf_page.get_pixmap(dpi=round(dpi), alpha=False)
-        img = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        # 显式标注：切掉 alpha 通道后形状类型会变，numpy 2.2 的存根把它当成不兼容赋值
+        img: np.ndarray = np.frombuffer(pix.samples, dtype=np.uint8).reshape(
+            pix.height, pix.width, pix.n
+        )
         if pix.n == 4:
             img = img[:, :, :3]
         return np.ascontiguousarray(img)

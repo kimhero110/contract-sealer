@@ -104,7 +104,12 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument("--out", type=Path, default=None, help="输出目录（默认与各源文件同目录）")
     batch.add_argument("--first-page", action="store_true", help="模板盖在首页（默认末页）")
     batch.add_argument("--perforation", metavar="印章名", help="同时用该章加盖骑缝章（全部页）")
-    batch.add_argument("--seed", type=int, default=None, help="随机种子（指定则可复现）")
+    batch.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="批次基准种子（整批可复现；每份文件按序号派生，章迹各不相同）",
+    )
     batch.add_argument("--angle", type=float, default=RandomSpec.angle_deg, help="随机角度上限（°）")
     batch.add_argument("--tone", type=float, default=RandomSpec.tone, help="随机色度上限（0–1）")
     batch.add_argument("--dust", type=float, default=RandomSpec.dust, help="蒙尘强度上限（0–1）")
