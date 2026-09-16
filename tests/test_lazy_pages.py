@@ -92,6 +92,41 @@ def test_thumbnail_does_not_touch_full_cache(tmp_path):
     doc.close()
 
 
+def test_mutation_drops_stale_lru_entry(tmp_path):
+    """变异之后 LRU 里那份渲染原图要立刻让位：它永远读不到了，留着只占额度。"""
+    path = _multipage_pdf(tmp_path, n=3)
+    doc = Document.open(path)
+    page = doc.pages[0]
+    _ = page.image
+    assert page.uid in doc._cache
+    page.image = np.zeros((10, 10, 3), dtype=np.uint8)
+    assert page.uid not in doc._cache
+    # 撤销（_override 抹回 None）仍能拿到正确原图——正确性不依赖那份缓存
+    page._override = None
+    assert page.image.shape[0] > 10
+    doc.close()
+
+
+def test_extend_moves_cache_to_new_owner(tmp_path):
+    """追加导入：已渲染的图跟着页搬到新文档，不留在源文档里空占内存。"""
+    dir_a, dir_b = tmp_path / "a", tmp_path / "b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    a = Document.open(_multipage_pdf(dir_a, n=2))
+    b = Document.open(_multipage_pdf(dir_b, n=2))
+    _ = b.pages[0].image
+    uid = b.pages[0].uid
+    assert uid in b._cache
+
+    added = a.extend(b)
+    assert added[0].uid == uid
+    assert uid in a._cache, "缓存应随页搬到新 owner"
+    assert uid not in b._cache, "源文档不该继续持有"
+    # 搬过来之后照常命中，不重新渲染
+    assert added[0].image is a._cache[uid]
+    a.close()
+
+
 def test_eager_page_still_works():
     """直接构造 Page(image=...) 的旧路径（测试/合成页）不受影响。"""
     img = np.full((100, 80, 3), 255, dtype=np.uint8)

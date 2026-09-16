@@ -22,12 +22,12 @@ from pathlib import Path
 import numpy as np
 
 from .datestamp import KIND_DATE
-from .document import MM_PER_INCH, Document, Page
+from .document import MM_PER_INCH, Document
 from .export import ExportOptions, export_pdf, make_output_path
 from .perforation import PerforationSpec, SlicePlacement, plan_perforation
 from .randomize import AppliedRandom, Randomizer, RandomSpec
 from .seal import Seal, list_library
-from .stamp import Placement, stamp_page
+from .stamp import Placement, stamp_image
 
 # 撤销快照要还原的记录字段。新增可变字段必须同步加进来，否则撤销会漏改。
 RECORD_FIELDS = (
@@ -311,9 +311,9 @@ class Session:
         """把该页所有记录按顺序合成到页面图像上。无记录时返回原图（不复制）。"""
         page = self.doc.pages[page_index]
         img = page.image
+        dpi = page.dpi  # 合成不改变图像尺寸，整页落章期间 DPI 恒定，算一次
         for rec in self.records(page_index):
-            cur = Page(image=img, phys_w_mm=page.phys_w_mm, phys_h_mm=page.phys_h_mm)
-            img = stamp_page(cur, rec.ink(), rec.placement())
+            img = stamp_image(img, dpi, rec.ink(), rec.placement())
         return img
 
     def render_all(

@@ -117,6 +117,10 @@ class Page:
         """写入即变异：脱离懒加载，永久驻留（旋转/校准依赖此语义）。"""
         self._override = arr
         self.revision += 1
+        if self._owner is not None:
+            # LRU 里那份渲染原图从此再也读不到（image 走 _override），留着只占额度。
+            # 撤销把 _override 抹回 None 时会重新渲染，正确性不依赖这份缓存。
+            self._owner._cache.pop(self.uid, None)
 
     @property
     def mutated(self) -> bool:
@@ -209,9 +213,12 @@ class Document:
         img = page._render_fn()
         self._cache[key] = img
         self._cache.move_to_end(key)
+        self._trim_cache()
+        return img
+
+    def _trim_cache(self) -> None:
         while len(self._cache) > self._cache_limit:
             self._cache.popitem(last=False)
-        return img
 
     def close(self) -> None:
         """释放 PDF 句柄与缓存（含追加导入带来的来源文档）。"""
@@ -237,6 +244,12 @@ class Document:
         added = list(other.pages)
         for page in added:
             page._owner = self
+            # 已渲染的图跟着页一起搬家：页换了 owner 之后只会查本文档的 _cache，
+            # 留在对方那里既读不到又要等 other.close() 才释放。
+            cached = other._cache.pop(page.uid, None)
+            if cached is not None:
+                self._cache[page.uid] = cached
+        self._trim_cache()
         self.pages.extend(added)
         self._sources.append(other)
         other.pages = []

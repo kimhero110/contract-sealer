@@ -33,7 +33,18 @@ def stamp_page(page: Page, seal_rgba: np.ndarray, placement: Placement) -> np.nd
 
     seal_rgba：已完成抠图与随机效果的透明墨迹图。
     """
-    dpi = page.dpi
+    return stamp_image(page.image, page.dpi, seal_rgba, placement)
+
+
+def stamp_image(
+    base_rgb: np.ndarray, dpi: float, seal_rgba: np.ndarray, placement: Placement
+) -> np.ndarray:
+    """stamp_page 的无 Page 版本：直接收一张页面图像与它的 DPI。
+
+    连续落章（一页上盖多枚）时用它，不必为每一枚章造一个临时 Page——
+    Page 在这条路径上唯一的作用就是把"图像 + DPI"捆在一起，而 DPI 在整页
+    落章期间恒定（合成不改变图像尺寸），算一次就够。
+    """
     scale = placement.scale
     if not (0.1 <= scale <= 10.0):
         raise ValueError(f"缩放超出合理范围: {scale}")
@@ -53,7 +64,7 @@ def stamp_page(page: Page, seal_rgba: np.ndarray, placement: Placement) -> np.nd
     # 3) 正片叠底合成
     cx = mm_to_px(placement.center_x_mm, dpi)
     cy = mm_to_px(placement.center_y_mm, dpi)
-    return _multiply_composite(page.image, resized, cx, cy, opacity)
+    return _multiply_composite(base_rgb, resized, cx, cy, opacity)
 
 
 def measure_ink_diameter_mm(page_image: np.ndarray, page: Page) -> float:
