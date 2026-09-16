@@ -2,6 +2,21 @@
 
 本项目以 [GNU AGPL-3.0](LICENSE) 发布。
 
+## 未发布
+
+### 工程
+
+- **CI 的 action 全部升到 Node 24 基座**，消掉「Node.js 20 is deprecated」告警：
+  checkout v4→v7、setup-python v5→v7、upload-artifact v4→v7、
+  download-artifact v4→v8、softprops/action-gh-release v2→v3。
+  逐个核过破坏性变更对本仓库的影响：checkout v7 只拦 `pull_request_target` /
+  `workflow_run` 的 fork PR 检出（本仓库用的是 `pull_request`）；v6 把凭据挪进
+  单独文件，而 Gitee 那步用的是自带 token 的显式 remote URL，不依赖它。
+  setup-python v7 删掉的 `pip-install` 入参本仓库没用。upload-artifact v7 新增的
+  `archive` 是选填，默认行为不变。download-artifact v8 有两条要注意：不再对
+  非 zip 内容强行解压（我们上传的是默认 zip，照常），以及**摘要不匹配从告警
+  升级为报错**——更严，但方向是对的。action-gh-release v3 是纯运行时升级。
+
 ## v0.6.1
 
 ### 修复

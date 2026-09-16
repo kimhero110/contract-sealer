@@ -15,8 +15,8 @@ jobs:
     name: 代码检查（ruff）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -29,8 +29,8 @@ jobs:
     name: 核心算法测试（Linux，无 Qt）
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -42,8 +42,8 @@ jobs:
     name: 全量测试（Windows，含 GUI）
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -72,8 +72,8 @@ jobs:
     if: github.event_name != 'pull_request'
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
           cache: pip
@@ -91,7 +91,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         run: 7z a -mx=9 -m0=lzma2 "dist/contract-sealer-win-${{ github.ref_name }}.7z" "dist/contract-sealer/"
       - name: 上传构建产物
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: contract-sealer-windows-exe
           path: |
@@ -101,7 +101,7 @@ jobs:
           retention-days: 30
       - name: 发布 Release（仅 v* 标签）
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: dist/contract-sealer-${{ github.ref_name }}.exe
           generate_release_notes: true
@@ -119,10 +119,10 @@ jobs:
       GITEE_USER: xu512
       GITEE_REPO: contract-sealer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # 浅克隆无法向 Gitee 推标签/main
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: contract-sealer-windows-exe
           path: dist
