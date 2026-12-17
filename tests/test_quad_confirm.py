@@ -13,7 +13,7 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog
 
-import app.main_window as mw
+import app.calibration as cal
 from app.main_window import MainWindow
 from core.document import A4_W_MM, Document, Page
 
@@ -67,7 +67,7 @@ def test_mouse_cancel_exits_calibration(qapp):
 
 def test_mouse_confirm_calibrates_even_without_canvas_focus(qapp, monkeypatch):
     """核心回归：焦点不在画布上时回车是送不到的，鼠标这条路必须照样能走完。"""
-    monkeypatch.setattr(mw, "WarpPreviewDialog", _AutoAcceptPreview)
+    monkeypatch.setattr(cal, "WarpPreviewDialog", _AutoAcceptPreview)
     win = _make_window(qapp)
     win._four_point_calibrate()
     win.panel.btn_export.setFocus()  # 焦点离开画布
