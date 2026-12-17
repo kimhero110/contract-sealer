@@ -13,15 +13,16 @@
 
 from __future__ import annotations
 
+import json
 import re
 import secrets
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from .datestamp import KIND_DATE
+from .datestamp import KIND_DATE, render_date_ink
 from .document import MM_PER_INCH, Document
 from .export import ExportOptions, export_pdf, make_output_path
 from .perforation import PerforationSpec, SlicePlacement, plan_perforation
@@ -78,7 +79,7 @@ class StampRecord:
         )
 
     def to_log(self, page_index: int) -> dict:
-        return {
+        entry: dict = {
             "page": page_index + 1,
             "seal": self.seal.name,
             "kind": "perforation_slice" if self.locked else self.seal.kind,
@@ -89,6 +90,10 @@ class StampRecord:
             "opacity": self.opacity,
             "random": self.applied.to_dict() if self.applied else None,
         }
+        if self.seal.kind == KIND_DATE and self.seal.image.shape[1] > 0:
+            h, w = self.seal.image.shape[:2]
+            entry["height_mm"] = round(self.size_mm * h / w, 3)
+        return entry
 
 
 def natural_key(path: str | Path) -> list[int | str]:
@@ -127,6 +132,7 @@ class Session:
     def __init__(self, doc: Document, seed: int | None = None):
         self.doc = doc
         self.stamps: dict[int, list[StampRecord]] = {}
+        self.perforations: dict[str, dict] = {}
         self.rng = Randomizer(new_seed() if seed is None else seed)
 
     # ── 记录 ──
@@ -259,7 +265,12 @@ class Session:
     # ── 骑缝章 ──
 
     def add_placements(
-        self, seal: Seal, placements: list[SlicePlacement], group: str
+        self,
+        seal: Seal,
+        placements: list[SlicePlacement],
+        group: str,
+        spec: PerforationSpec | None = None,
+        applied: AppliedRandom | None = None,
     ) -> set[int]:
         """把切片放置结果转成 locked 记录挂到各页。返回受影响的页码集合。"""
         touched: set[int] = set()
@@ -281,6 +292,14 @@ class Session:
                 ),
             )
             touched.add(pl.page_index)
+        if spec is not None and touched:
+            self.perforations[group] = {
+                "group": group,
+                "seal": seal.name,
+                "page_indices": sorted(touched),
+                "spec": asdict(spec.clamped()),
+                "applied": applied.to_dict() if applied is not None else None,
+            }
         return touched
 
     def add_perforation(
@@ -293,7 +312,7 @@ class Session:
     ) -> set[int]:
         """不经对话框的骑缝章：全局随机 → 切片 → 落到各页。返回受影响页码。"""
         seed = new_seed() if seed is None else seed
-        processed, _ = Randomizer(seed).apply_auto(seal.image, random_spec)
+        processed, applied = Randomizer(seed).apply_auto(seal.image, random_spec)
         if page_indices is None:
             page_indices = list(range(len(self.doc.pages)))
         spec = perf_spec or PerforationSpec(seed=seed)
@@ -303,7 +322,7 @@ class Session:
             placements = plan_perforation(processed, self.doc.pages, page_indices, spec)
         except ValueError as e:
             raise ValueError(f"骑缝章：{e}") from e
-        return self.add_placements(seal, placements, f"perf_{seed}")
+        return self.add_placements(seal, placements, f"perf_{seed}", spec=spec, applied=applied)
 
     # ── 渲染与导出 ──
 
@@ -316,20 +335,30 @@ class Session:
             img = stamp_image(img, dpi, rec.ink(), rec.placement())
         return img
 
-    def render_all(
+    def iter_rendered_pages(
         self, progress: ProgressFn | None = None, cancelled: CancelFn | None = None
-    ) -> list[np.ndarray]:
+    ) -> Iterator[np.ndarray]:
+        """按页序流式合成页面图像，避免高页数文档在内存中同时驻留全部 RGB 数组。"""
         total = len(self.doc.pages)
-        images: list[np.ndarray] = []
         for i in range(total):
             if cancelled is not None and cancelled():
                 raise ExportCancelled()
             if progress is not None:
                 progress(i, total, f"合成第 {i + 1}/{total} 页")
-            images.append(self.render_page(i))
-        return images
+            yield self.render_page(i)
+
+    def render_all(
+        self, progress: ProgressFn | None = None, cancelled: CancelFn | None = None
+    ) -> list[np.ndarray]:
+        return list(self.iter_rendered_pages(progress, cancelled))
 
     def sealog(self, spec: RandomSpec) -> dict:
+        active_groups = {
+            rec.group
+            for records in self.stamps.values()
+            for rec in records
+            if rec.locked and rec.group
+        }
         return {
             # 顶层 seed 仅供参考；复现的权威数据是每枚章的 random.applied 值
             "seed": self.rng.seed,
@@ -337,6 +366,9 @@ class Session:
             "random_spec": {"angle_deg": spec.angle_deg, "tone": spec.tone, "dust": spec.dust},
             "source": str(self.doc.source_path) if self.doc.source_path else None,
             "page_count": len(self.doc.pages),
+            "perforations": [
+                entry for gid, entry in self.perforations.items() if gid in active_groups
+            ],
             "stamps": [
                 rec.to_log(page_idx)
                 for page_idx, records in sorted(self.stamps.items())
@@ -358,17 +390,22 @@ class Session:
         progress: ProgressFn | None = None,
         cancelled: CancelFn | None = None,
     ) -> Path:
-        """所见即所得地导出：直接用各记录已采样的 processed 图像，不重采样。"""
-        images = self.render_all(progress, cancelled)
-        if cancelled is not None and cancelled():
-            raise ExportCancelled()
-        if progress is not None:
-            progress(len(images), len(images), "写入 PDF")
-        return export_pdf(self.doc.pages, images, out_path, self.sealog(spec), options)
+        """所见即所得地流式导出：逐页合成并编码写入 PDF，峰值内存不随页数线性膨胀。"""
+        total = len(self.doc.pages)
+
+        def _stream() -> Iterator[np.ndarray]:
+            yield from self.iter_rendered_pages(progress, cancelled)
+            if cancelled is not None and cancelled():
+                raise ExportCancelled()
+            if progress is not None:
+                progress(total, total, "写入 PDF")
+
+        return export_pdf(self.doc.pages, _stream(), out_path, self.sealog(spec), options)
 
     def close(self) -> None:
         self.doc.close()
         self.stamps = {}
+        self.perforations = {}
 
     def _check_page(self, page_index: int) -> None:
         if not 0 <= page_index < len(self.doc.pages):
@@ -447,12 +484,122 @@ def _stamp_one(path: str, job: BatchJob, index: int = 0) -> BatchResult:
         if applied == 0:
             return BatchResult(source=path, error="模板中的印章不在库中")
         if job.perforation_seal is not None:
-            session.add_perforation(job.perforation_seal, job.random_spec, seed)
+            # 骑缝章从会话随机流派生独立子种子：整批仍可复现，但不再与模板首章撞种子
+            perf_seed = session.rng.derive_seed() if seed is not None else None
+            session.add_perforation(job.perforation_seal, job.random_spec, perf_seed)
         out = session.export(
             session.output_path(job.out_dir), job.random_spec, job.export_options
         )
         return BatchResult(source=path, output=out)
     except Exception as e:
         return BatchResult(source=path, error=str(e))
+    finally:
+        session.close()
+
+
+# ── 重放 .sealog ──
+
+
+def replay_sealog(
+    sealog_path: Path,
+    seals_by_name: dict[str, Seal],
+    source_override: Path | None = None,
+    out_path: Path | None = None,
+    progress: ProgressFn | None = None,
+    cancelled: CancelFn | None = None,
+) -> Path:
+    """按 .sealog 记录的参数精确重放一次导出（支持普通章、签名、日期戳与骑缝章）。"""
+    log = json.loads(Path(sealog_path).read_text(encoding="utf-8"))
+    source_raw = str(source_override) if source_override is not None else log.get("source")
+    if not source_raw:
+        raise ValueError("sealog 未记录源文件路径，请通过 --source 指定原件")
+    source_path = Path(source_raw)
+    if not source_path.exists():
+        raise FileNotFoundError(f"找不到源文件：{source_path}")
+
+    rs = log.get("random_spec") or {}
+    random_spec = RandomSpec(
+        angle_deg=float(rs.get("angle_deg", RandomSpec.angle_deg)),
+        tone=float(rs.get("tone", RandomSpec.tone)),
+        dust=float(rs.get("dust", RandomSpec.dust)),
+    )
+    eo = log.get("export_options") or {}
+    export_options = ExportOptions(
+        image_format=str(eo.get("image_format", ExportOptions.image_format)),
+        jpeg_quality=int(eo.get("jpeg_quality", ExportOptions.jpeg_quality)),
+    ).normalized()
+
+    session = Session(build_document([source_path]), seed=log.get("seed"))
+    try:
+        # 1) 重放骑缝章（按记录的完整 PerforationSpec + 全局 AppliedRandom 精确切片）
+        for perf in log.get("perforations") or []:
+            seal = seals_by_name.get(perf["seal"])
+            if seal is None:
+                raise ValueError(f"印章库中找不到骑缝章「{perf['seal']}」")
+            applied_raw = perf.get("applied")
+            applied = AppliedRandom.from_dict(applied_raw) if applied_raw else None
+            processed = Randomizer.apply(seal.image, applied) if applied else seal.image
+            perf_spec = PerforationSpec(**perf["spec"])
+            placements = plan_perforation(
+                processed, session.doc.pages, list(perf["page_indices"]), perf_spec
+            )
+            session.add_placements(
+                seal, placements, str(perf["group"]), spec=perf_spec, applied=applied
+            )
+
+        # 2) 重放普通章 / 签名 / 日期戳
+        for item in log.get("stamps") or []:
+            kind = item.get("kind")
+            if kind == "perforation_slice":
+                continue
+            page_idx = int(item["page"]) - 1
+            cx, cy = float(item["center_mm"][0]), float(item["center_mm"][1])
+            size_mm = float(item["size_mm"])
+            rot = float(item.get("rotation_deg", 0.0))
+            opacity = float(item.get("opacity", 1.0))
+
+            if kind == KIND_DATE:
+                page = session.doc.pages[page_idx]
+                height_mm = float(item.get("height_mm", 4.5))
+                ink = render_date_ink(str(item["seal"]), height_mm=height_mm, dpi=page.dpi)
+                date_seal = Seal(name=str(item["seal"]), kind=KIND_DATE, image=ink, phys_mm=size_mm)
+                session.add(
+                    page_idx,
+                    StampRecord(
+                        seal=date_seal,
+                        center_x_mm=cx,
+                        center_y_mm=cy,
+                        size_mm=size_mm,
+                        rotation_deg=rot,
+                        opacity=opacity,
+                        processed=ink,
+                    ),
+                )
+                continue
+
+            seal = seals_by_name.get(item["seal"])
+            if seal is None:
+                raise ValueError(f"印章库中找不到「{item['seal']}」")
+            rnd_raw = item.get("random")
+            applied = AppliedRandom.from_dict(rnd_raw) if rnd_raw else None
+            processed = Randomizer.apply(seal.image, applied) if applied else seal.image
+            session.add(
+                page_idx,
+                StampRecord(
+                    seal=seal,
+                    center_x_mm=cx,
+                    center_y_mm=cy,
+                    size_mm=size_mm,
+                    rotation_deg=rot,
+                    opacity=opacity,
+                    applied=applied,
+                    processed=processed,
+                ),
+            )
+
+        target = out_path if out_path is not None else session.output_path(None)
+        if target.is_dir():
+            target = session.output_path(target)
+        return session.export(target, random_spec, export_options, progress, cancelled)
     finally:
         session.close()

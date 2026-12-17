@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -23,7 +24,7 @@ import numpy as np
 from PIL import Image
 
 from .extract import KIND_SEAL, KIND_SIGNATURE
-from .paths import app_data_dir
+from .paths import app_data_dir, atomic_write_text, safe_slug
 
 # KIND_* 由本模块再导出：调用方谈的是"印章的类型"，不该去 extract 里拿
 __all__ = [
@@ -61,14 +62,24 @@ class Seal:
         meta_path = library_dir / f"{slug}.json"
         if not overwrite and (png_path.exists() or meta_path.exists()):
             raise FileExistsError(str(png_path))
-        Image.fromarray(self.image, "RGBA").save(png_path)
+        tmp_png = png_path.with_name(f"{png_path.stem}.tmp{os.getpid()}.png")
+        try:
+            Image.fromarray(self.image, "RGBA").save(tmp_png, format="PNG")
+            os.replace(tmp_png, png_path)
+        except BaseException:
+            if tmp_png.exists():
+                try:
+                    tmp_png.unlink()
+                except OSError:
+                    pass
+            raise
         meta = {
             "name": self.name,
             "kind": self.kind,
             "phys_mm": self.phys_mm,
             "created": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
-        meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
+        atomic_write_text(meta_path, json.dumps(meta, ensure_ascii=False, indent=2))
         return png_path
 
     @classmethod
@@ -109,12 +120,4 @@ def list_library(library_dir: Path) -> list[Path]:
 
 
 def _safe_slug(name: str) -> str:
-    """文件名安全的标识：保留中英文数字，其余替换为 _。"""
-    out = []
-    for ch in name.strip():
-        if ch.isalnum() or ch in ("-", "_"):
-            out.append(ch)
-        else:
-            out.append("_")
-    slug = "".join(out).strip("_")
-    return slug or f"seal_{int(time.time())}"
+    return safe_slug(name, fallback_prefix="seal")

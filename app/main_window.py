@@ -14,7 +14,6 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
@@ -41,39 +40,30 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app.calibration import CalibrationController
 from app.canvas import PageCanvas, StampItem, np_rgb_to_qpixmap
 from app.dialogs import (
     AboutDialog,
-    CalibrateDialog,
     DateStampDialog,
     ExportOptionsDialog,
-    WarpPreviewDialog,
 )
 from app.imageutil import display_image, thumbnail
 from app.perforation_dialog import PerforationDialog
 from app.seal_panel import SealPanel
 from app.widgets import FitButton, VScrollArea
 from app.worker import run_with_progress
-from core.autocal import (
-    auto_calibrate_page,
-    initial_quad,
-    map_points_through,
-    quad_aspect,
-    warp_to_a4,
-)
 from core.datestamp import KIND_DATE, ink_width_mm, render_date_ink
-from core.document import (
-    ASPECT_A_SERIES,
-    ASPECT_TOLERANCE,
-    Document,
-    Page,
-    PageState,
-    calibrate_paper_edge,
+from core.document import Document, Page, mm_to_px
+from core.history import (
+    UNDO_LIMIT,
+    HistoryStack,
+    Snapshot,
+    capture_snapshot,
+    restore_snapshot,
 )
 from core.randomize import Randomizer
 from core.seal import KIND_SEAL, Seal, default_library_dir
 from core.session import (
-    RECORD_FIELDS,
     BatchJob,
     ExportCancelled,
     Session,
@@ -91,20 +81,7 @@ from core.template import (
     save_template,
 )
 
-MM_PER_INCH = 25.4
-UNDO_LIMIT = 50
-
 __all__ = ["MainWindow", "StampRecord"]  # StampRecord 从 core.session 再导出：测试与旧调用方沿用
-
-
-@dataclass
-class _Snapshot:
-    """一份可完整还原的会话状态。页与记录都存对象引用 + 字段值，不深拷像素。"""
-
-    pages: list[Page]
-    page_state: list[PageState]
-    stamps: dict[int, list[tuple[StampRecord, tuple]]]
-    current: int
 
 
 class MainWindow(QMainWindow):
@@ -118,8 +95,10 @@ class MainWindow(QMainWindow):
         self.settings = Settings.load()
         self._syncing = False
         self._pending_rec: StampRecord | None = None
-        self._undo_stack: list[tuple[str, _Snapshot, _Snapshot]] = []
-        self._redo_stack: list[tuple[str, _Snapshot, _Snapshot]] = []
+        self._history = HistoryStack(UNDO_LIMIT)
+        self._undo_stack = self._history.undo_stack
+        self._redo_stack = self._history.redo_stack
+        self._calibration = CalibrationController(self)
         # 页缩略图缓存：键含"当前变异图像"的身份，旋转/校准后自动失效
         self._thumb_cache: dict[tuple[int, int], object] = {}
 
@@ -389,43 +368,18 @@ class MainWindow(QMainWindow):
 
     # ── 撤销 / 重做 ──
 
-    def _snapshot(self) -> _Snapshot:
-        pages = list(self.doc.pages) if self.doc is not None else []
-        return _Snapshot(
-            pages=pages,
-            page_state=[p.state() for p in pages],
-            stamps={
-                i: [(r, tuple(getattr(r, f) for f in RECORD_FIELDS)) for r in recs]
-                for i, recs in self.stamps.items()
-            },
-            current=self.current_page,
-        )
+    def _snapshot(self) -> Snapshot:
+        return capture_snapshot(self._active(), self.current_page)
 
-    def _restore(self, snap: _Snapshot) -> None:
-        if self.doc is None:
+    def _restore(self, snap: Snapshot) -> None:
+        if self.session is None:
             return
-        self.doc.pages = list(snap.pages)
-        for page, state in zip(snap.pages, snap.page_state, strict=True):
-            page.restore(state)
-        restored: dict[int, list[StampRecord]] = {}
-        for index, entries in snap.stamps.items():
-            recs = []
-            for rec, values in entries:
-                for field, value in zip(RECORD_FIELDS, values, strict=True):
-                    setattr(rec, field, value)
-                recs.append(rec)
-            if recs:
-                restored[index] = recs
-        self.stamps = restored
-        self._rebuild_page_list(select=snap.current)
+        current = restore_snapshot(self.session, snap)
+        self._rebuild_page_list(select=current)
 
     @contextmanager
     def _command(self, label: str):
-        """把一次状态变更包成可撤销/可重做的命令。
-
-        用法：with self._command("盖章"): ...改状态...
-        没打开文档时退化为直通，不压栈。
-        """
+        """把一次状态变更包成可撤销/可重做的命令（异常时自动回滚）。"""
         if self.doc is None:
             yield
             return
@@ -433,48 +387,43 @@ class MainWindow(QMainWindow):
         try:
             yield
         except Exception:
-            # 全有或全无：动作中途失败就回滚，绝不把半改完的状态留给用户
             self._restore(before)
             raise
-        after = self._snapshot()
-        self._undo_stack.append((label, before, after))
-        del self._undo_stack[:-UNDO_LIMIT]
-        self._redo_stack.clear()
+        self._history.push(label, before, self._snapshot())
         self._update_history_actions()
 
     def _undo(self) -> None:
-        if not self._undo_stack:
+        item = self._history.pop_undo()
+        if item is None:
             self.info_label.setText("没有可撤销的操作")
             return
-        label, before, after = self._undo_stack.pop()
+        label, before = item
         self._restore(before)
-        self._redo_stack.append((label, before, after))
         self._update_history_actions()
         self.info_label.setText(f"已撤销：{label}")
 
     def _redo(self) -> None:
-        if not self._redo_stack:
+        item = self._history.pop_redo()
+        if item is None:
             self.info_label.setText("没有可重做的操作")
             return
-        label, before, after = self._redo_stack.pop()
+        label, after = item
         self._restore(after)
-        self._undo_stack.append((label, before, after))
         self._update_history_actions()
         self.info_label.setText(f"已重做：{label}")
 
     def _update_history_actions(self) -> None:
-        self.undo_act.setEnabled(bool(self._undo_stack))
+        self.undo_act.setEnabled(self._history.can_undo)
         self.undo_act.setText(
-            f"撤销：{self._undo_stack[-1][0]}" if self._undo_stack else "撤销"
+            f"撤销：{self._history.undo_label}" if self._history.undo_label else "撤销"
         )
-        self.redo_act.setEnabled(bool(self._redo_stack))
+        self.redo_act.setEnabled(self._history.can_redo)
         self.redo_act.setText(
-            f"重做：{self._redo_stack[-1][0]}" if self._redo_stack else "重做"
+            f"重做：{self._history.redo_label}" if self._history.redo_label else "重做"
         )
 
     def _clear_history(self) -> None:
-        self._undo_stack.clear()
-        self._redo_stack.clear()
+        self._history.clear()
         self._update_history_actions()
 
     # ── 文件打开与文档管理 ──
@@ -626,9 +575,9 @@ class MainWindow(QMainWindow):
             return None
         page = self.doc.pages[self.current_page]
         dpi = page.dpi
-        cx = round(x_mm / MM_PER_INCH * dpi)
-        cy = round(y_mm / MM_PER_INCH * dpi)
-        r = round(HALF_WINDOW_MM / MM_PER_INCH * dpi)
+        cx = round(mm_to_px(x_mm, dpi))
+        cy = round(mm_to_px(y_mm, dpi))
+        r = round(mm_to_px(HALF_WINDOW_MM, dpi))
         img = page.image
         h, w = img.shape[:2]
         x0, y0 = max(0, cx - r), max(0, cy - r)
@@ -800,7 +749,7 @@ class MainWindow(QMainWindow):
             return
         seed = new_seed()
         # 印章先过一遍全局随机效果（角度/色度/蒙尘），再切割
-        processed_seal, _applied = Randomizer(seed).apply_auto(
+        processed_seal, applied = Randomizer(seed).apply_auto(
             seal.image, self.panel.random_spec()
         )
         dlg = PerforationDialog(
@@ -811,7 +760,9 @@ class MainWindow(QMainWindow):
 
         group = f"perf_{seed}"
         with self._command("应用骑缝章"):
-            touched_pages = self._active().add_placements(seal, dlg.placements, group)
+            touched_pages = self._active().add_placements(
+                seal, dlg.placements, group, spec=dlg.spec, applied=applied
+            )
             target = (
                 self.current_page if self.current_page in touched_pages else min(touched_pages)
             )
@@ -979,125 +930,22 @@ class MainWindow(QMainWindow):
             self._refresh_page_thumbnail(self.current_page)
 
     def _four_point_calibrate(self) -> None:
-        """四点纸边校准：自动检测纸面四角作为初值，用户拖把手微调。
-
-        扫描件自带白边 → 页面边界 ≠ 纸张边界。确认后按透视变换把页面
-        拉伸裁正为标准 A4，白边消失、物理尺寸精确。
-        """
-        if self.doc is None or self.current_page < 0:
-            return
-        page = self.doc.pages[self.current_page]
-        quad_px, detected = initial_quad(page.image)
-        dpi = page.dpi
-        pts_mm = [
-            (float(x) / dpi * MM_PER_INCH, float(y) / dpi * MM_PER_INCH) for x, y in quad_px
-        ]
-        self.canvas.start_quad_adjust(pts_mm)
-        source = "已自动检测到纸面四角" if detected else "未检测到纸边，先给了个默认框"
-        self.info_label.setText(
-            f"四点校准：{source}。拖动蓝色把手贴住纸的四个角，"
-            "拖空白处可平移、滚轮缩放，方向键微调 0.1mm。\n"
-            "完成后点画布底部的「✓ 完成校准」，或按回车；取消点「✕ 取消」或按 Esc。"
-        )
+        self._calibration.start_four_point()
 
     def _on_quad_changed(self, pts_mm: list) -> None:
-        """拖动中实时提示长宽比：偏离 A 系纸的 √2 通常意味着角点没贴准。"""
-        if self.doc is None or self.current_page < 0:
-            return
-        dpi = self.doc.pages[self.current_page].dpi
-        quad_px = np.array(
-            [[x / MM_PER_INCH * dpi, y / MM_PER_INCH * dpi] for x, y in pts_mm],
-            dtype=np.float32,
-        )
-        ratio = quad_aspect(quad_px)
-        deviation = abs(ratio - ASPECT_A_SERIES) / ASPECT_A_SERIES
-        ok = deviation <= ASPECT_TOLERANCE
-        verdict = "接近 A 系纸" if ok else "偏离 A 系纸，检查角点是否贴准"
-        self.info_label.setText(
-            f"当前框选长宽比 {ratio:.3f}（A 系纸为 {ASPECT_A_SERIES:.3f}）——{verdict}。\n"
-            "点「✓ 完成校准」或按回车确认，「✕ 取消」或 Esc 取消。"
-        )
-        # 同一状态也送到画布浮条上：拖把手时视线在纸角，不在右侧信息栏。
-        # 两句提示刻意等长，拖动中确认条才不会左右抖。
-        self.canvas.set_quad_hint(
-            f"纸面比例 {ratio:.3f}　" + ("✓ 接近 A 系纸" if ok else "⚠ 偏离 A 系纸")
-        )
+        self._calibration.on_quad_changed(pts_mm)
 
     def _on_quad_cancelled(self) -> None:
-        self.info_label.setText("已取消四点校准")
+        self._calibration.on_quad_cancelled()
 
     def _on_quad_accepted(self, pts_mm: list) -> None:
-        page = self._active().doc.pages[self.current_page]
-        old_dpi = page.dpi
-        # 场景 mm → 页面像素
-        quad_px = np.array(
-            [[x / MM_PER_INCH * old_dpi, y / MM_PER_INCH * old_dpi] for x, y in pts_mm],
-            dtype=np.float32,
-        )
-        # 先在副本上试变换，用户确认后再应用
-        trial = Page(image=page.image, phys_w_mm=page.phys_w_mm, phys_h_mm=page.phys_h_mm)
-        homography = warp_to_a4(trial, quad_px)
-        if homography is None:
-            QMessageBox.warning(
-                self, "四点无效",
-                "四个把手围成的区域太小（可能挤在一起或几乎共线），请拉开后再确认。",
-            )
-            return  # 把手留在原处，用户接着调，不必从头再来
-        if WarpPreviewDialog(self, trial.image).exec() != QDialog.DialogCode.Accepted:
-            return  # 同上：预览里觉得不对就继续拖，把手不撤
-
-        with self._command("四点纸边校准"):
-            # 已盖章坐标映射：旧 mm → 旧像素 →(H)→ 新像素 → 新 mm
-            recs = self.stamps.get(self.current_page, [])
-            new_dpi = trial.dpi
-            if recs:
-                old_pts = np.array(
-                    [
-                        [r.center_x_mm / MM_PER_INCH * old_dpi,
-                         r.center_y_mm / MM_PER_INCH * old_dpi]
-                        for r in recs
-                    ],
-                    dtype=np.float32,
-                )
-                for r, (nx, ny) in zip(recs, map_points_through(homography, old_pts), strict=True):
-                    r.center_x_mm = float(nx) / new_dpi * MM_PER_INCH
-                    r.center_y_mm = float(ny) / new_dpi * MM_PER_INCH
-            page.image = trial.image
-            page.phys_w_mm, page.phys_h_mm = trial.phys_w_mm, trial.phys_h_mm
-            page.needs_calibration = False
-            self.canvas.cancel_quad_adjust()
-            self._on_page_changed(self.current_page, resync=False)
-            self._refresh_page_thumbnail(self.current_page)
-        self.info_label.setText("四点校准完成：页面已拉伸为标准 A4（210×297mm）")
+        self._calibration.on_quad_accepted(pts_mm)
 
     def _calibrate(self) -> None:
-        if self.doc is None:
-            return
-        page = self.doc.pages[max(self.current_page, 0)]
-        dlg = CalibrateDialog(self, page.phys_w_mm, page.phys_h_mm)
-        if dlg.exec() != QDialog.DialogCode.Accepted:
-            return
-        w_mm, h_mm, apply_all = dlg.values()
-        with self._command("纸边校准"):
-            for p in self.doc.pages if apply_all else [page]:
-                calibrate_paper_edge(p, w_mm, h_mm)
-            self._on_page_changed(self.current_page, resync=False)
+        self._calibration.manual_calibrate()
 
     def _auto_calibrate(self) -> None:
-        if self.doc is None:
-            return
-        ok, fail = 0, []
-        with self._command("自动纸边检测"):
-            for i, page in enumerate(self.doc.pages):
-                if auto_calibrate_page(page):
-                    ok += 1
-                else:
-                    fail.append(i + 1)
-            self._on_page_changed(self.current_page, resync=False)
-        msg = f"{ok} 页检测并校正成功。"
-        if fail:
-            msg += f"\n第 {fail} 页未检测到纸边，请改用手动校准。"
-        QMessageBox.information(self, "自动纸边检测", msg)
+        self._calibration.auto_calibrate()
 
     # ── 删除与骑缝组管理 ──
 
@@ -1190,8 +1038,15 @@ class MainWindow(QMainWindow):
         name, ok = QInputDialog.getText(self, "保存模板", "模板名称：")
         if not ok or not name.strip():
             return
+        clean = name.strip()
         try:
-            save_template(default_template_dir(), name.strip(), entries)
+            save_template(default_template_dir(), clean, entries)
+        except FileExistsError:
+            ret = QMessageBox.question(
+                self, "覆盖模板", f"已存在同名（或文件名相同）模板「{clean}」，是否覆盖？"
+            )
+            if ret == QMessageBox.StandardButton.Yes:
+                save_template(default_template_dir(), clean, entries, overwrite=True)
         except ValueError as e:
             QMessageBox.warning(self, "保存失败", str(e))
 

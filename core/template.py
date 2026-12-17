@@ -9,22 +9,26 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from .paths import app_data_dir
+from .paths import app_data_dir, atomic_write_text, safe_slug
 
 
 def default_template_dir() -> Path:
     return app_data_dir() / "templates"
 
 
-def save_template(template_dir: Path, name: str, entries: list[dict]) -> Path:
+def save_template(
+    template_dir: Path, name: str, entries: list[dict], overwrite: bool = False
+) -> Path:
     """entries: [{seal_name, kind, rel_x, rel_y, size_mm, rotation_deg, opacity}]"""
     template_dir.mkdir(parents=True, exist_ok=True)
     if not entries:
         raise ValueError("模板为空：当前页没有任何盖章")
-    path = template_dir / f"{_safe(name)}.json"
-    path.write_text(
+    path = template_dir / f"{safe_slug(name, fallback_prefix='template')}.json"
+    if not overwrite and path.exists():
+        raise FileExistsError(str(path))
+    atomic_write_text(
+        path,
         json.dumps({"name": name, "entries": entries}, ensure_ascii=False, indent=2),
-        encoding="utf-8",
     )
     return path
 
@@ -38,8 +42,3 @@ def list_templates(template_dir: Path) -> list[Path]:
     if not template_dir.exists():
         return []
     return sorted(template_dir.glob("*.json"))
-
-
-def _safe(name: str) -> str:
-    out = [ch if (ch.isalnum() or ch in "-_") else "_" for ch in name.strip()]
-    return "".join(out).strip("_") or "template"

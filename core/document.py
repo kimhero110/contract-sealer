@@ -355,11 +355,17 @@ class Document:
             with Image.open(path) as im:
                 w, h = _exif_size(im)  # EXIF 修正后的显示尺寸（方向自愈）
 
+            if h >= w:
+                phys_w, phys_h = A4_W_MM, A4_H_MM
+            else:
+                phys_w, phys_h = A4_H_MM, A4_W_MM
+            real_dpi = w / (phys_w / MM_PER_INCH)
+
             def render(pp=path):
                 return _load_rgb_exif(pp)
 
-            def thumb(d, pp=path, w=w, h=h):
-                tw = max(1, round(w * d / dpi))
+            def thumb(d, pp=path, w=w, h=h, page_dpi=real_dpi):
+                tw = max(1, round(w * d / page_dpi))
                 with Image.open(pp) as im:
                     # JPEG draft 模式：DCT 域直接缩放解码，比全量解码快一个数量级
                     # （多图文档打开/翻页的主要卡顿源，网络共享盘尤甚）
@@ -368,11 +374,6 @@ class Document:
                 return cv2.resize(
                     arr, (tw, max(1, round(h * tw / w))), interpolation=cv2.INTER_AREA
                 )
-
-            if h >= w:
-                phys_w, phys_h = A4_W_MM, A4_H_MM
-            else:
-                phys_w, phys_h = A4_H_MM, A4_W_MM
             page = Page(
                 phys_w_mm=phys_w,
                 phys_h_mm=phys_h,

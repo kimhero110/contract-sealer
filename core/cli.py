@@ -17,7 +17,7 @@ from . import __version__
 from .export import DEFAULT_JPEG_QUALITY, FORMAT_JPEG, FORMAT_PNG, ExportOptions
 from .randomize import RandomSpec
 from .seal import default_library_dir
-from .session import BatchJob, batch_stamp, load_library
+from .session import BatchJob, batch_stamp, load_library, replay_sealog
 from .template import default_template_dir, list_templates, load_template
 
 
@@ -83,6 +83,27 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     return 1 if failed else 0
 
 
+def _cmd_replay(args: argparse.Namespace) -> int:
+    seals = load_library(args.library)
+
+    def progress(done: int, total: int, text: str) -> None:
+        print(f"[{done}/{total}] {text}", flush=True)
+
+    try:
+        out = replay_sealog(
+            args.sealog,
+            seals,
+            source_override=args.source,
+            out_path=args.out,
+            progress=progress,
+        )
+    except Exception as e:
+        print(f"重放失败：{e}", file=sys.stderr)
+        return 1
+    print(f"✓ 重放完成 → {out}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="contract-sealer", description="扫描合同盖章工具（命令行）"
@@ -119,6 +140,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--quality", type=int, default=DEFAULT_JPEG_QUALITY, help="JPEG 质量 1–100（默认 92）"
     )
     batch.set_defaults(func=_cmd_batch)
+
+    replay = sub.add_parser("replay", help="按 .sealog 精确重放一次导出")
+    replay.add_argument("sealog", type=Path, help="导出生成的 .sealog 文件路径")
+    replay.add_argument("--source", type=Path, default=None, help="覆盖 .sealog 中的原件路径")
+    replay.add_argument("--out", type=Path, default=None, help="输出文件路径或目录")
+    replay.set_defaults(func=_cmd_replay)
     return parser
 
 

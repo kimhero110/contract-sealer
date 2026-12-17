@@ -17,8 +17,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from .document import Page, mm_to_px
-from .stamp import _multiply_composite, _rotate_rgba
+from .document import Page, mm_to_px, px_to_mm
+from .stamp import _multiply_composite, _resize_keep_alpha, _rotate_rgba
 
 SIDE_LEFT = "left"
 SIDE_RIGHT = "right"
@@ -103,12 +103,13 @@ class SlicePlacement:
     """一个切片放到一页上的全部信息（拼合预览与导出共用）。"""
 
     page_index: int            # 文档页码（0-based）
-    slice_rgba: np.ndarray     # 已应用逐页抖动（旋转）的切片图
-    right_edge_mm: float       # 切片右边缘 x（物理 mm，页坐标系）
+    slice_rgba: np.ndarray     # 已按目标页 DPI 重采样并应用逐页旋转抖动的切片图
+    right_edge_mm: float       # 切片右边缘 x（物理 mm，页坐标系；左开口时为左边缘 + 切片宽）
     top_mm: float              # 切片顶部 y（物理 mm，页坐标系）
     y_offset_mm: float         # 实际垂直抖动量（拼合预览对齐用）
-    width_px: int              # 切割宽度（原始，不含旋转扩边）
+    width_px: int              # 切割宽度（参考页 DPI，不含旋转扩边）
     slice_order: int = 0       # 该切片在印章里的左起序号（拼合按它排，不按页序）
+    dpi: float = 0.0           # 切片对应的目标页 DPI（0 表示与参考页一致，用于混 DPI 拼合预览）
 
 
 def min_slice_warning(diameter_mm: float, page_count: int) -> str | None:
@@ -199,15 +200,16 @@ def plan_perforation(
         raise ValueError(warn)
 
     rng = np.random.default_rng(spec.seed)
-    # 以第一页的 DPI 为切割分辨率基准（同一文档内 DPI 一致；混尺寸页面各自换算）
+    # 以第一页的 DPI 为切割分辨率基准；混 DPI 页面在下方按各自 DPI 重采样
     ref_page = pages[page_indices[0]]
-    total_px = max(len(page_indices), round(mm_to_px(spec.diameter_mm, ref_page.dpi)))
+    ref_dpi = ref_page.dpi
+    total_px = max(len(page_indices), round(mm_to_px(spec.diameter_mm, ref_dpi)))
 
     # 整体旋转在切割前完成
     seal = seal_rgba
     if abs(spec.rotation_deg) > 1e-6:
         seal = _rotate_rgba(seal, spec.rotation_deg)
-    seal = _resize_width(seal, total_px)
+    seal = _resize_keep_alpha(seal, total_px)
 
     widths = slice_widths_px(total_px, len(page_indices), spec.width_jitter, rng)
     slices = slice_seal(seal, widths)
@@ -215,9 +217,15 @@ def plan_perforation(
     placements: list[SlicePlacement] = []
     for order, page_idx in enumerate(page_indices):
         page = pages[page_idx]
+        page_dpi = page.dpi
         # 切片序号随开口方向镜像；逐页抖动仍按页序采样，换边不改变各页的抖动量
         slice_idx = slice_index_for_page(order, len(page_indices), spec.side)
         sl = slices[slice_idx]
+
+        # 混 DPI 文档适配：切片按 ref_dpi 切出，落到不同 DPI 页前重采样到 page_dpi，
+        # 否则非参考页上的切片物理尺寸会按 ref_dpi / page_dpi 失真，左骑缝坐标也会偏移。
+        if abs(page_dpi - ref_dpi) > 1e-3:
+            sl = _resample_dpi(sl, ref_dpi, page_dpi)
 
         # 逐页微抖动（有硬上限）
         dy_mm = float(rng.uniform(-spec.offset_jitter_mm, spec.offset_jitter_mm))
@@ -225,19 +233,19 @@ def plan_perforation(
         if abs(drot) > 1e-6:
             sl = _rotate_keep_width(sl, drot)
 
-        # 位置：右边缘贴 纸边 - inset；y 按各页独立度量
+        # 位置：右边缘贴 纸边 - inset（左开口时左边缘贴 纸边 + inset）；y 按各页独立度量
         if spec.auto_edge:
             # 逐页检测真实纸边（扫描件白边/灰边自适应），各页独立
             edge_px = detect_paper_edge_x_px(page.image, spec.side)
-            paper_edge_mm = px_to_mm_at(edge_px + (1 if spec.side == SIDE_RIGHT else 0), page.dpi)
+            paper_edge_mm = px_to_mm(edge_px + (1 if spec.side == SIDE_RIGHT else 0), page_dpi)
         else:
             paper_edge_mm = page.phys_w_mm if spec.side == SIDE_RIGHT else 0.0
         if spec.side == SIDE_RIGHT:
             right_edge_mm = paper_edge_mm - spec.inset_mm
         else:
-            right_edge_mm = paper_edge_mm + spec.inset_mm + px_to_mm_at(sl.shape[1], page.dpi)
+            right_edge_mm = paper_edge_mm + spec.inset_mm + px_to_mm(sl.shape[1], page_dpi)
         if spec.y_mm is None:
-            top_mm = (page.phys_h_mm - px_to_mm_at(sl.shape[0], page.dpi)) / 2
+            top_mm = (page.phys_h_mm - px_to_mm(sl.shape[0], page_dpi)) / 2
         else:
             top_mm = spec.y_mm
         top_mm += dy_mm
@@ -251,6 +259,7 @@ def plan_perforation(
                 y_offset_mm=dy_mm,
                 width_px=widths[slice_idx],
                 slice_order=slice_idx,
+                dpi=page_dpi,
             )
         )
     return placements
@@ -265,8 +274,8 @@ def apply_perforation(
         page = pages[pl.page_index]
         img = out.get(pl.page_index, page.image)
         h_px, w_px = pl.slice_rgba.shape[:2]
-        cx_mm = pl.right_edge_mm - px_to_mm_at(w_px, page.dpi) / 2
-        cy_mm = pl.top_mm + px_to_mm_at(h_px, page.dpi) / 2
+        cx_mm = pl.right_edge_mm - px_to_mm(w_px, page.dpi) / 2
+        cy_mm = pl.top_mm + px_to_mm(h_px, page.dpi) / 2
         cx_px = mm_to_px(cx_mm, page.dpi)
         cy_px = mm_to_px(cy_mm, page.dpi)
         out[pl.page_index] = _multiply_composite(img, pl.slice_rgba, cx_px, cy_px, 1.0)
@@ -285,8 +294,15 @@ def assemble_preview(
     if not placements:
         raise ValueError("没有切片")
     ordered = sorted(placements, key=lambda p: p.slice_order)
-    total_w = sum(p.slice_rgba.shape[1] for p in ordered)
-    max_h = max(p.slice_rgba.shape[0] for p in ordered)
+    # 混 DPI 文档的切片统一换算回 ref_dpi 再拼接，避免不同页切片高低不齐
+    norm_slices = [
+        _resample_dpi(p.slice_rgba, p.dpi, ref_dpi)
+        if p.dpi > 0 and abs(p.dpi - ref_dpi) > 1e-3
+        else p.slice_rgba
+        for p in ordered
+    ]
+    total_w = sum(sl.shape[1] for sl in norm_slices)
+    max_h = max(sl.shape[0] for sl in norm_slices)
     pad_px = round(mm_to_px(pad_mm, ref_dpi))
     jitter_range_px = max(
         (round(mm_to_px(abs(p.y_offset_mm), ref_dpi)) for p in ordered), default=0
@@ -297,8 +313,7 @@ def assemble_preview(
 
     x = pad_px
     base_y = pad_px + jitter_range_px
-    for p in ordered:
-        sl = p.slice_rgba
+    for p, sl in zip(ordered, norm_slices, strict=True):
         dy_px = round(mm_to_px(p.y_offset_mm, ref_dpi))
         region = canvas[base_y + dy_px : base_y + dy_px + sl.shape[0], x : x + sl.shape[1]]
         # 画布尺寸已按 max_h + 抖动上限算足，正常进不到这里；真进来了也必须推进 x——
@@ -333,16 +348,14 @@ def _rotate_keep_width(rgba: np.ndarray, angle_deg: float) -> np.ndarray:
     return np.ascontiguousarray(rotated[:, left : left + target_w])
 
 
-def px_to_mm_at(px: float, dpi: float) -> float:
-    return px / dpi * 25.4
-
-
-def _resize_width(rgba: np.ndarray, target_w: int) -> np.ndarray:
+def _resample_dpi(rgba: np.ndarray, from_dpi: float, to_dpi: float) -> np.ndarray:
     import cv2
 
-    h, w = rgba.shape[:2]
-    if w == target_w:
-        return rgba
-    target_h = max(1, round(h * target_w / w))
-    interp = cv2.INTER_AREA if target_w < w else cv2.INTER_CUBIC
+    scale = to_dpi / from_dpi
+    target_w = max(1, round(rgba.shape[1] * scale))
+    target_h = max(1, round(rgba.shape[0] * scale))
+    interp = cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC
     return cv2.resize(rgba, (target_w, target_h), interpolation=interp)
+
+
+_resize_width = _resize_keep_alpha

@@ -55,6 +55,7 @@ python -m venv .venv
 .venv\Scripts\python.exe -m core.cli list                                   # 看看有哪些章和模板
 .venv\Scripts\python.exe -m core.cli batch --template 末页落款 --out D:\out ^
     --perforation 公章 合同1.pdf 合同2.pdf 合同3.pdf                        # 套模板 + 骑缝章，逐份导出
+.venv\Scripts\python.exe -m core.cli replay 合同1_已盖章_xxx.sealog         # 按 .sealog 精确重放导出
 ```
 
 导出默认 JPEG 质量 92（300DPI 下肉眼看不出）；原件是文字页或还要过 OCR，

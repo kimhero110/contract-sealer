@@ -4,8 +4,20 @@
 
 ## 未发布
 
+### 修复
+
+- **高页数 PDF 导出改为流式逐页渲染与编码。** `Session.export` 与 `export_pdf` 不再一次性把整份文档所有页的 RGB 图像攒进列表，峰值内存从 O(N) 降回单页级，真正与页面 LRU 缓存协同。
+- **混 DPI 文档骑缝章切片物理尺寸与内缩对齐。** `plan_perforation` 在落到非参考 DPI 页面前先重采样到目标页 DPI，`assemble_preview` 同步按参考 DPI 归一化，解决非参考页切片放大/缩水与左骑缝落位偏移。
+- **批量模式骑缝章与模板首章种子解耦。** `_stamp_one` 通过 `Randomizer.derive_seed()` 为骑缝章派生独立可复现子种子，避免同一份文件内骑缝章与模板首章复用同一随机流起点。
+- **图片文档缩略图改按页面真实 DPI 缩放。** `Document.from_images` 不再对高/低分辨率照片一律按固定 300DPI 算缩略图宽。
+
+### 新增
+
+- **`.sealog` 完整重放闭环。** 骑缝章参数与全局随机量随 `.sealog` 落盘，新增 `core.session.replay_sealog` 与命令行 `python -m core.cli replay <xxx.sealog>`，支持普通章、签名、日期戳与骑缝章的逐像素复现。
+
 ### 工程
 
+- **主窗口拆解与公共工具收口。** 撤销快照栈抽离为无 Qt 的 `core/history.py`（`HistoryStack`），校准交互流程抽离为 `app/calibration.py`（`CalibrationController`）；重复的毫米/像素换算、RGBA 缩放/旋转与 slug 转义收口为单一实现；`.sealog` / 设置 / 模板 / 印章全部改为临时文件 + `os.replace` 原子写，模板保存新增撞名覆盖确认。
 - **CI 的 action 全部升到 Node 24 基座**，消掉「Node.js 20 is deprecated」告警：
   checkout v4→v7、setup-python v5→v7、upload-artifact v4→v7、
   download-artifact v4→v8、softprops/action-gh-release v2→v3。

@@ -14,7 +14,8 @@ from dataclasses import asdict, dataclass
 
 import cv2
 import numpy as np
-from PIL import Image
+
+from .stamp import _rotate_rgba
 
 # 硬上限（方案 §4.9 表格）
 CAP_ANGLE_DEG = 5.0
@@ -70,13 +71,17 @@ class Randomizer:
         self.seed = int(seed)
         self._rng = np.random.default_rng(self.seed)
 
+    def derive_seed(self) -> int:
+        """从当前随机流派生一个子种子（可复现且与主随机流不重合）。"""
+        return int(self._rng.integers(0, 2**31 - 1))
+
     def sample(self, spec: RandomSpec) -> AppliedRandom:
         spec = spec.clamped()
         return AppliedRandom(
             angle_deg=float(self._rng.uniform(-spec.angle_deg, spec.angle_deg)),
             tone_scale=float(self._rng.uniform(1.0 - spec.tone, 1.0 + spec.tone)),
             dust=float(self._rng.uniform(0.0, spec.dust)),
-            dust_seed=int(self._rng.integers(0, 2**31 - 1)),
+            dust_seed=self.derive_seed(),
         )
 
     @staticmethod
@@ -84,7 +89,7 @@ class Randomizer:
         """把已采样的随机量应用到 RGBA 图像。纯函数：同输入必同输出。"""
         out = rgba
         if abs(applied.angle_deg) > 1e-6:
-            out = _rotate(out, applied.angle_deg)
+            out = _rotate_rgba(out, applied.angle_deg)
         if abs(applied.tone_scale - 1.0) > 1e-6:
             out = _tone(out, applied.tone_scale)
         if applied.dust > 1e-6:
@@ -95,13 +100,6 @@ class Randomizer:
         """采样并应用，返回 (结果, 实际随机量)。"""
         applied = self.sample(spec)
         return self.apply(rgba, applied), applied
-
-
-def _rotate(rgba: np.ndarray, angle_deg: float) -> np.ndarray:
-    """绕中心旋转，画布扩大防裁切。逆时针为正。"""
-    im = Image.fromarray(rgba, "RGBA")
-    rotated = im.rotate(angle_deg, resample=Image.Resampling.BICUBIC, expand=True)
-    return np.array(rotated)
 
 
 def _tone(rgba: np.ndarray, scale: float) -> np.ndarray:

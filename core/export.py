@@ -15,6 +15,7 @@ import io
 import json
 import os
 import time
+from collections.abc import Iterable, Sized
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -23,6 +24,7 @@ import pymupdf
 from PIL import Image
 
 from .document import MM_PER_INCH, PT_PER_INCH, Page
+from .paths import atomic_write_text
 
 FORMAT_JPEG = "jpeg"
 FORMAT_PNG = "png"
@@ -60,25 +62,26 @@ def make_output_path(source_path: Path | None, out_dir: Path, suffix: str = ".pd
 
 def export_pdf(
     pages: list[Page],
-    images: list[np.ndarray],
+    images: Iterable[np.ndarray],
     out_path: Path,
     sealog: dict,
     options: ExportOptions | None = None,
 ) -> Path:
-    """压平导出 PDF。images[i] 为 pages[i] 盖章后的 RGB 图像（尺寸可与原页不同）。
+    """压平导出 PDF。images 按页序产出盖章后的 RGB 图像（支持流式迭代器）。
 
     页面物理尺寸取自 pages[i]，保证打印尺寸正确。编码方式见 ExportOptions。
     """
     options = (options or ExportOptions()).normalized()
-    if len(pages) != len(images):
-        raise ValueError("pages 与 images 数量不一致")
     if not pages:
         raise ValueError("没有可导出的页面")
+    if isinstance(images, Sized) and len(pages) != len(images):
+        raise ValueError("pages 与 images 数量不一致")
 
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = out_path.with_name(f"{out_path.stem}.tmp{os.getpid()}{out_path.suffix}")
 
+    doc: pymupdf.Document | None = None
     try:
         doc = pymupdf.open()
         for page, img in zip(pages, images, strict=True):
@@ -89,9 +92,15 @@ def export_pdf(
         # 先写临时文件
         doc.save(tmp_path, deflate=True)
         doc.close()
+        doc = None
         # 原子改名（同目录，Windows 下 os.replace 可覆盖空目标，但目标由 make_output_path 保证唯一）
         os.replace(tmp_path, out_path)
     except BaseException:
+        if doc is not None:
+            try:
+                doc.close()
+            except Exception:
+                pass
         # 中断/失败：清理临时文件，不留下损坏输出
         if tmp_path.exists():
             try:
@@ -170,5 +179,4 @@ def _write_sealog(out_path: Path, sealog: dict) -> Path:
     log.setdefault("exported_at", time.strftime("%Y-%m-%dT%H:%M:%S"))
     log.setdefault("output", out_path.name)
     log_path = out_path.with_suffix(".sealog")
-    log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2), encoding="utf-8")
-    return log_path
+    return atomic_write_text(log_path, json.dumps(log, ensure_ascii=False, indent=2))

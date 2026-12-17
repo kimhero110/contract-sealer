@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from .export import ExportOptions
-from .paths import app_data_dir
+from .paths import app_data_dir, atomic_write_text
 
 # 输出目录的特殊值：跟随源文件所在目录（默认行为）
 OUTPUT_DIR_BESIDE_SOURCE = ""
@@ -45,11 +45,7 @@ class Settings:
 
     def save(self, path: Path | None = None) -> Path:
         path = path or settings_path()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            json.dumps(asdict(self), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        return path
+        return atomic_write_text(path, json.dumps(asdict(self), ensure_ascii=False, indent=2))
 
     def export_options(self) -> ExportOptions:
         return ExportOptions(self.export_format, self.jpeg_quality).normalized()

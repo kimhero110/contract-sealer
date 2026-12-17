@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
 
 APP_DIR_NAME = "contract-sealer"
@@ -34,3 +35,28 @@ def app_data_dir() -> Path:
         base = os.environ.get("XDG_CONFIG_HOME")
         root = Path(base) if base else Path.home() / ".config"
     return root / APP_DIR_NAME
+
+
+def safe_slug(name: str, fallback_prefix: str = "item") -> str:
+    """文件名安全的标识：保留中英文数字与 -/_，其余替换为 _。"""
+    out = [ch if (ch.isalnum() or ch in ("-", "_")) else "_" for ch in name.strip()]
+    slug = "".join(out).strip("_")
+    return slug or f"{fallback_prefix}_{int(time.time())}"
+
+
+def atomic_write_text(path: Path, text: str, encoding: str = "utf-8") -> Path:
+    """原子写文本文件：先写同目录临时文件，再 os.replace，避免中途失败留下半截文件。"""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.stem}.tmp{os.getpid()}{path.suffix}")
+    try:
+        tmp_path.write_text(text, encoding=encoding)
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+    return path
